@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Screen and touch rotation
+# Waits for other startup entries that turn the screen, so that the motion sensor has the last word.
+Exec=sh -c "sleep 4; exec miix-rotate follow"
+NoDisplay=true

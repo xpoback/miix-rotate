@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Automatic Rotation On/Off
+Comment=Lets the motion sensor turn the screen, or keeps it as it is
+Exec=miix-rotate auto toggle
+Icon=object-rotate-left
+Categories=Settings;

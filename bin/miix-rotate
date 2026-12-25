@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+# Usage: miix-rotate right|left|normal|inverted|next   turns the screen, touch included
+#        miix-rotate auto on|off|toggle                automatic rotation from the motion sensor
+#        miix-rotate follow                            background part: keeps touch matched to the screen, whatever
+#                                                      turns it, and turns the screen when automatic rotation is on
+#        miix-rotate repair                            restarts the panel and the desktop icons when they ignore taps;
+#                                                      "follow" does this by itself
+#        miix-rotate                                   shows the current state
+import ctypes as C, os, pathlib, struct, subprocess, sys, syslog
+
+OUTPUT, TOUCH = b'DSI-1', b'FTSC1000'
+# RandR rotation bit: name, touch matrix of a screen that fills the whole desktop
+ROTATION = {1: ('normal', (1, 0, 0, 0, 1, 0)), 2: ('left', (0, -1, 1, 1, 0, 0)),
+            4: ('inverted', (-1, 0, 1, 0, -1, 1)), 8: ('right', (0, 1, 0, -1, 0, 1))}
+NAMES = [name for name, _ in ROTATION.values()]
+# Side of the tablet that points up, as the sensor service names it
+SENSOR = {'normal': 'normal', 'left-up': 'left', 'right-up': 'right', 'bottom-up': 'inverted'}
+PANEL, ICONS = 'lxqt-panel.desktop', 'lxqt-desktop.desktop'    # names in LXQt's session manager
+QUIET_MS = 1500    # time without device changes before a repair
+SETTLE_MS = 600    # the tablet has to be held still this long before the screen turns
+AUTO_OFF = pathlib.Path(os.environ.get('XDG_CONFIG_HOME') or pathlib.Path.home() / '.config') / 'miix-rotate' / 'auto-off'
+L, I, P = C.c_ulong, C.c_int, C.c_void_p
+
+class Device(C.Structure):
+    _fields_ = [('id', I), ('name', C.c_char_p), ('use', I), ('attachment', I), ('enabled', I),
+                ('num_classes', I), ('classes', P)]
+class Resources(C.Structure):
+    _fields_ = [('time', L), ('config_time', L), ('ncrtc', I), ('crtcs', C.POINTER(L)),
+                ('noutput', I), ('outputs', C.POINTER(L)), ('nmode', I), ('modes', P)]
+class Output(C.Structure):
+    _fields_ = [('time', L), ('crtc', L), ('name', C.c_char_p), ('name_len', I)]
+class Crtc(C.Structure):
+    _fields_ = [('time', L), ('x', I), ('y', I), ('width', C.c_uint), ('height', C.c_uint),
+                ('mode', L), ('rotation', C.c_ushort)]
+class EventMask(C.Structure):
+    _fields_ = [('device', I), ('length', I), ('mask', C.c_char_p)]
+
+x, xi, rr = C.CDLL('libX11.so.6'), C.CDLL('libXi.so.6'), C.CDLL('libXrandr.so.2')
+def declare(lib, name, result, *args):
+    getattr(lib, name).restype, getattr(lib, name).argtypes = result, args
+declare(x, 'XOpenDisplay', P, C.c_char_p)
+declare(x, 'XDefaultRootWindow', L, P)
+declare(x, 'XInternAtom', L, P, C.c_char_p, I)
+declare(x, 'XSync', I, P, I)
+declare(x, 'XNextEvent', I, P, P)
+declare(x, 'XGetEventData', I, P, P)
+declare(x, 'XFreeEventData', None, P, P)
+declare(x, 'XFree', I, P)
+declare(x, 'XGetWindowProperty', I, P, L, L, C.c_long, C.c_long, I, L, C.POINTER(L), C.POINTER(I), C.POINTER(L), C.POINTER(L), C.POINTER(P))
+declare(x, 'XPending', I, P)
+declare(x, 'XConnectionNumber', I, P)
+declare(x, 'XGetGeometry', I, P, L, C.POINTER(L), *[C.POINTER(I)] * 2, *[C.POINTER(C.c_uint)] * 4)
+declare(xi, 'XIQueryVersion', I, P, C.POINTER(I), C.POINTER(I))
+declare(xi, 'XIQueryDevice', C.POINTER(Device), P, I, C.POINTER(I))
+declare(xi, 'XIFreeDeviceInfo', None, C.POINTER(Device))
+declare(xi, 'XISelectEvents', I, P, L, C.POINTER(EventMask), I)
+declare(xi, 'XIChangeProperty', None, P, I, L, L, I, I, C.c_char_p, I)
+declare(rr, 'XRRSelectInput', None, P, L, I)
+declare(rr, 'XRRGetScreenResourcesCurrent', C.POINTER(Resources), P, L)
+declare(rr, 'XRRFreeScreenResources', None, C.POINTER(Resources))
+declare(rr, 'XRRGetOutputInfo', C.POINTER(Output), P, C.POINTER(Resources), L)
+declare(rr, 'XRRFreeOutputInfo', None, C.POINTER(Output))
+declare(rr, 'XRRGetCrtcInfo', C.POINTER(Crtc), P, C.POINTER(Resources), L)
+declare(rr, 'XRRFreeCrtcInfo', None, C.POINTER(Crtc))
+
+# A screen can disappear between two requests, the next event brings the new state.
+ignore_error = C.CFUNCTYPE(I, P, P)(lambda display, error: 0)
+x.XSetErrorHandler(ignore_error)
+d = x.XOpenDisplay(None)
+if not d:
+    sys.exit('miix-rotate: no desktop found, DISPLAY is not set or not reachable')
+root = x.XDefaultRootWindow(d)
+
+def screen():
+    """Rotation bit, position and size of the built-in screen, None while it is off."""
+    found, res = None, rr.XRRGetScreenResourcesCurrent(d, root)
+    if not res:
+        return None
+    for n in range(res.contents.noutput):
+        out = rr.XRRGetOutputInfo(d, res, res.contents.outputs[n])
+        if not out:
+            continue
+        if out.contents.name == OUTPUT and out.contents.crtc:
+            crtc = rr.XRRGetCrtcInfo(d, res, out.contents.crtc)
+            if crtc:
+                c = crtc.contents
+                found = (c.rotation & 15, c.x, c.y, c.width, c.height)
+                rr.XRRFreeCrtcInfo(crtc)
+        rr.XRRFreeOutputInfo(out)
+    rr.XRRFreeScreenResources(res)
+    return found if found and found[0] in ROTATION and found[3] else None
+
+def match_touch():
+    """Gives the touch panel the position and rotation of the built-in screen."""
+    now = screen()
+    if not now:
+        return None, 0
+    bit, left, top, width, height = now
+    r, a, b = L(), I(), I()
+    total_w, total_h, u, v = (C.c_uint() for _ in range(4))
+    x.XGetGeometry(d, root, *map(C.byref, (r, a, b, total_w, total_h, u, v)))
+    m = ROTATION[bit][1]
+    sx, sy, ox, oy = width / total_w.value, height / total_h.value, left / total_w.value, top / total_h.value
+    matrix = (sx * m[0], sx * m[1], sx * m[2] + ox, sy * m[3], sy * m[4], sy * m[5] + oy, 0, 0, 1)
+    prop = x.XInternAtom(d, b'Coordinate Transformation Matrix', 0)
+    kind = x.XInternAtom(d, b'FLOAT', 0)
+    count, panels = I(), 0
+    devices = xi.XIQueryDevice(d, 0, C.byref(count))
+    for dev in devices[:count.value]:
+        if dev.name.startswith(TOUCH) and b'UNKNOWN' not in dev.name:
+            xi.XIChangeProperty(d, dev.id, prop, kind, 32, 0, struct.pack('9f', *matrix), 9)
+            panels += 1
+    xi.XIFreeDeviceInfo(devices)
+    x.XSync(d, 0)
+    return (ROTATION[bit][0], matrix), panels
+
+def turn(direction):
+    return subprocess.run(['xrandr', '--output', OUTPUT.decode(), '--rotate', direction]).returncode == 0
+
+def window_property(window, name):
+    """List of numbers stored in a window property, empty when it is missing."""
+    kind, bits, count, left, data = L(), I(), L(), L(), P()
+    x.XGetWindowProperty(d, window, x.XInternAtom(d, name, 0), 0, 4096, 0, 0,
+                         *map(C.byref, (kind, bits, count, left, data)))
+    values = list(C.cast(data, C.POINTER(L))[:count.value]) if data and bits.value == 32 else []
+    if data:
+        x.XFree(data)
+    return values
+
+def folder_windows_open():
+    """True while the program that draws the desktop icons also has other windows, such as folders or a running copy."""
+    desktop, owners = x.XInternAtom(d, b'_NET_WM_WINDOW_TYPE_DESKTOP', 0), {True: set(), False: set()}
+    for w in window_property(root, b'_NET_CLIENT_LIST'):
+        owners[desktop in window_property(w, b'_NET_WM_WINDOW_TYPE')].update(window_property(w, b'_NET_WM_PID'))
+    return bool(owners[True] & owners[False])
+
+class TouchFault:
+    """A running Qt program ignores all taps after an input device came or went while a finger was on it."""
+    def __init__(self):
+        self.fingers, self.happened = set(), False
+    def finger_down(self, number):
+        self.fingers.add(number)
+    def finger_up(self, number):
+        self.fingers.discard(number)
+    def device_change(self):
+        self.happened |= bool(self.fingers)
+    def panel_gone(self):
+        self.fingers.clear()
+
+class Repair:
+    """Restarts the panel and the icons through LXQt's session manager."""
+    def __init__(self):
+        from gi.repository import Gio, GLib
+        self.GLib, self.waiting, self.stopping = GLib, False, set()
+        self.session = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, None, 'org.lxqt.session',
+                                                      '/LXQtSession', 'org.lxqt.session', None)
+        self.session.connect('g-signal', self.changed)
+    def running(self):
+        return self.session.call_sync('listModules', None, 0, 5000, None).unpack()[0]
+    def changed(self, proxy, sender, signal, args):
+        if signal == 'moduleStateChanged' and args.unpack()[1] is False:
+            self.start(args.unpack()[0])
+    def start(self, module):
+        if module in self.stopping:
+            self.stopping.discard(module)
+            self.session.call_sync('startModule', self.GLib.Variant('(s)', (module,)), 0, 5000, None)
+            syslog.syslog(f'restarted {module}')
+        return False
+    def restart(self, module):
+        if module in self.running() and module not in self.stopping:
+            self.stopping.add(module)
+            self.session.call_sync('stopModule', self.GLib.Variant('(s)', (module,)), 0, 5000, None)
+    def icons(self):
+        self.waiting = folder_windows_open()
+        if not self.waiting:
+            self.restart(ICONS)
+        return self.waiting
+    def run(self):
+        try:
+            self.restart(PANEL)
+            if not self.waiting and self.icons():
+                syslog.syslog('icons restart when the last folder window is closed')
+                self.GLib.timeout_add(2000, self.icons)
+        except self.GLib.Error as e:
+            syslog.syslog(f'repair failed: {e.message}')
+            return False
+        return True
+
+def repair():
+    job = Repair()
+    if not job.run():
+        sys.exit('miix-rotate: LXQt\'s session manager does not answer')
+    loop = job.GLib.MainLoop()
+    job.GLib.timeout_add(200, lambda: bool(job.stopping) or loop.quit())
+    job.GLib.timeout_add(8000, loop.quit)
+    loop.run()
+    if job.stopping:
+        sys.exit('miix-rotate: did not stop: ' + ', '.join(job.stopping))
+    print('panel restarted,', 'icons not: close the folder windows and run this again' if job.waiting else 'icons restarted')
+
+def follow():
+    from gi.repository import Gio, GLib
+    syslog.openlog('miix-rotate')
+    major, minor = I(2), I(2)
+    xi.XIQueryVersion(d, C.byref(major), C.byref(minor))
+    # Bit 11: a device came or went, for example the keyboard, or the touch panel after sleep.
+    # Bits 22 and 24: finger down and up, wherever it is.
+    xi.XISelectEvents(d, root, C.byref(EventMask(0, 4, struct.pack('<I', 1 << 11 | 1 << 22 | 1 << 24))), 1)
+    # Bits 0 to 2: screen, crtc and output changes.
+    rr.XRRSelectInput(d, root, 7)
+    event = C.create_string_buffer(192)
+    sensor, timer, repair_timer = None, 0, 0
+    fault = TouchFault()
+    try:
+        job = Repair()
+    except GLib.Error as e:
+        job = None
+        syslog.syslog(f'no repair of ignored taps: {e.message}')
+
+    def quiet():
+        nonlocal repair_timer
+        if fault.fingers:
+            return True
+        repair_timer, fault.happened = 0, False
+        syslog.syslog('a device changed while the screen was touched, restarting panel and icons')
+        job.run()
+        return False
+
+    def read_event():
+        """Handles the event just read, returns True when the touch rotation has to be set again."""
+        nonlocal repair_timer
+        if struct.unpack_from('i', event)[0] != 35 or not x.XGetEventData(d, C.addressof(event)):
+            return True
+        kind, data = struct.unpack_from('i', event, 36)[0], struct.unpack_from('P', event, 48)[0]
+        finger = C.c_int.from_address(data + 56).value if kind in (22, 24) else 0
+        x.XFreeEventData(d, C.addressof(event))
+        if kind == 22:
+            fault.finger_down(finger)
+        elif kind == 24:
+            fault.finger_up(finger)
+        elif kind == 11:
+            fault.device_change()
+            if fault.happened and job:
+                if repair_timer:
+                    GLib.source_remove(repair_timer)
+                repair_timer = GLib.timeout_add(QUIET_MS, quiet)
+        return kind == 11
+
+    def on_screen(*_):
+        # The requests in match_touch() can queue new events without waking the main loop again.
+        while x.XPending(d):
+            changed = False
+            while x.XPending(d):
+                x.XNextEvent(d, event)
+                changed |= read_event()
+            if changed and not match_touch()[1]:
+                fault.panel_gone()
+        return True
+
+    def settled():
+        nonlocal timer
+        timer = 0
+        value = sensor and sensor.get_cached_property('AccelerometerOrientation')
+        # Lying flat gives no direction, the screen then stays as it is.
+        wanted = value and SENSOR.get(value.get_string())
+        now = screen()
+        if wanted and now and not AUTO_OFF.exists() and ROTATION[now[0]][0] != wanted:
+            turn(wanted)
+        return False
+
+    def on_sensor(*_):
+        nonlocal timer
+        if timer:
+            GLib.source_remove(timer)
+        timer = GLib.timeout_add(SETTLE_MS, settled)
+
+    def sensor_found(bus, name, owner):
+        nonlocal sensor
+        try:
+            sensor = Gio.DBusProxy.new_sync(bus, 0, None, name, '/net/hadess/SensorProxy', name, None)
+            sensor.connect('g-properties-changed', lambda p, changed, gone:
+                           'AccelerometerOrientation' in changed.unpack() and on_sensor())
+            sensor.call_sync('ClaimAccelerometer', None, 0, 5000, None)
+            on_sensor()
+        except GLib.Error as e:
+            print('miix-rotate: motion sensor not usable:', e.message, file=sys.stderr)
+
+    def sensor_lost(*_):
+        nonlocal sensor
+        sensor = None
+
+    AUTO_OFF.parent.mkdir(parents=True, exist_ok=True)
+    switch = Gio.File.new_for_path(str(AUTO_OFF)).monitor_file(0, None)
+    switch.connect('changed', on_sensor)
+    Gio.bus_watch_name(Gio.BusType.SYSTEM, 'net.hadess.SensorProxy', 0, sensor_found, sensor_lost)
+    GLib.io_add_watch(x.XConnectionNumber(d), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, on_screen)
+    match_touch()
+    on_screen()
+    GLib.MainLoop().run()
+
+args = sys.argv[1:]
+command = args[0] if args else ''
+if not (args in [[], ['next'], ['follow'], ['repair'], ['auto', 'on'], ['auto', 'off'], ['auto', 'toggle']] or len(args) == 1 and command in NAMES):
+    sys.exit('Usage: miix-rotate [right|left|normal|inverted|next|auto on|auto off|auto toggle|repair|follow]')
+if command == 'follow':
+    follow()
+if command == 'repair':
+    syslog.openlog('miix-rotate')
+    repair()
+    sys.exit()
+if command == 'auto':
+    if args[1] == 'on' or args[1] == 'toggle' and AUTO_OFF.exists():
+        AUTO_OFF.unlink(missing_ok=True)
+    else:
+        AUTO_OFF.parent.mkdir(parents=True, exist_ok=True)
+        AUTO_OFF.touch()
+if command == 'next':
+    now = screen()
+    order = ['normal', 'right', 'inverted', 'left']
+    command = order[(order.index(ROTATION[now[0]][0]) + 1) % 4] if now else 'right'
+if command in NAMES and not turn(command):
+    sys.exit('miix-rotate: xrandr failed')
+state, panels = match_touch()
+if not state:
+    sys.exit('miix-rotate: the built-in screen is off')
+if not panels:
+    sys.exit('miix-rotate: touch panel not found')
+print('screen and touch:', state[0], '| automatic rotation:', 'off' if AUTO_OFF.exists() else 'on')

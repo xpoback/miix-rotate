@@ -1,0 +1,11 @@
+Package: miix-rotate
+Version: 1.0
+Architecture: all
+Section: x11
+Priority: optional
+Maintainer: miix-rotate maintainers <maintainers@miix-rotate.invalid>
+Depends: python3, python3-gi, gir1.2-glib-2.0, libx11-6, libxi6, libxrandr2, x11-xserver-utils, iio-sensor-proxy
+Description: Screen, touch and automatic rotation for the Lenovo Miix 300
+ Turns the screen from the motion sensor or by command and keeps the touch
+ panel matched to it. Restarts LXQt's panel and desktop icons when they ignore
+ taps after the keyboard was detached. For X11.
