@@ -1,6 +1,14 @@
-# miix-rotate
+# miix-rotate: screen, touch and automatic rotation for the Lenovo Miix 300 on Linux
 
-Screen rotation with touch for the Lenovo Miix 300-10IBY, on Debian 12 with an X11 desktop (tested with LXQt 1.2 and xfwm4 on 2026-12-25).
+Screen rotation with a matching touchscreen for the Lenovo Miix 300-10IBY tablet (type 80NR, Intel Atom Z3735F), on Debian 12 with an X11 desktop (tested with LXQt 1.2 and xfwm4 on 2026-12-25).
+
+**Is this your problem?**
+
+- After `xrandr --rotate`, the touchscreen axes are wrong and taps land in the wrong place.
+- The screen does not turn when you turn the tablet.
+- After the keyboard was detached, the LXQt panel and the desktop icons ignore taps.
+
+What it does:
 
 - The screen turns by itself when you turn the tablet.
 - The touch panel follows every rotation, also one made with `xrandr` or a settings program.
