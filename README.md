@@ -57,8 +57,6 @@ A direction chosen by hand stays until the tablet is turned the next time.
 | What did the background part do? | `journalctl -t miix-rotate` |
 | No desktop after a change of `90-miix-rotate.conf` | Delete `/usr/share/X11/xorg.conf.d/90-miix-rotate.conf` on a text console (Ctrl+Alt+F2) |
 
-The camera drivers for the same tablet, and the steps for an empty tablet, are in the project `miix-cameras`.
-
 Wayland desktops do not use this program. They rotate screen and touch themselves with `iio-sensor-proxy`.
 
 Remove: `sudo apt remove miix-rotate`.
@@ -80,6 +78,12 @@ Remove: `sudo apt remove miix-rotate`.
 ## Another tablet
 
 At the top of `bin/miix-rotate`, set `OUTPUT` to the screen's name from `xrandr` and `TOUCH` to the beginning of the touch panel's name from `/proc/bus/input/devices`. Use the same names in `90-miix-rotate.conf`.
+
+## More for this tablet
+
+- [lenovo-miix-300-linux](https://github.com/xpoback/lenovo-miix-300-linux): the guide, what works and what does not
+- [miix-cameras](https://github.com/xpoback/miix-cameras): drivers for both cameras
+- [miix-wifi](https://github.com/xpoback/miix-wifi): keeps the Wi-Fi connected
 
 ## License
 
