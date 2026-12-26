@@ -5,3 +5,4 @@ Comment=Turns the screen and the touch panel by a quarter
 Exec=miix-rotate next
 Icon=object-rotate-right
 Categories=Settings;
+NotShowIn=GNOME;

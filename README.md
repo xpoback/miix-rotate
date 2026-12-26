@@ -2,6 +2,8 @@
 
 Screen rotation with a matching touchscreen for the Lenovo Miix 300-10IBY tablet (type 80NR, Intel Atom Z3735F), on Debian 12 with an X11 desktop (tested with LXQt 1.2 and xfwm4 on 2026-12-25).
 
+**You do not need this with GNOME on Wayland.** It turns screen and touch by itself while the keyboard is detached, with the package `iio-sensor-proxy`. This program is for LXQt and other X11 desktops.
+
 **Is this your problem?**
 
 - After `xrandr --rotate`, the touchscreen axes are wrong and taps land in the wrong place.
@@ -24,7 +26,7 @@ Copy this folder to the tablet, open a terminal in it and run:
 ```
 
 ```bash
-sudo apt install ./dist/miix-rotate_1.0_all.deb
+sudo apt install ./dist/miix-rotate_1.1_all.deb
 ```
 
 Log out and in again. Then check:
@@ -56,8 +58,6 @@ A direction chosen by hand stays until the tablet is turned the next time.
 | The cursor moves but taps do nothing | `miix-rotate repair`, or log out and in |
 | What did the background part do? | `journalctl -t miix-rotate` |
 | No desktop after a change of `90-miix-rotate.conf` | Delete `/usr/share/X11/xorg.conf.d/90-miix-rotate.conf` on a text console (Ctrl+Alt+F2) |
-
-Wayland desktops do not use this program. They rotate screen and touch themselves with `iio-sensor-proxy`.
 
 Remove: `sudo apt remove miix-rotate`.
 
